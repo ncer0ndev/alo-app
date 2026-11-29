@@ -95,6 +95,12 @@ async function testConnection() {
   await query({ sql: 'SELECT 1' });
 }
 
+// Release native SQLite handles before tests remove their temporary databases.
+async function close() {
+  if (pgPool) await pgPool.end();
+  else sqliteClient?.close();
+}
+
 // Hem libsql (yerel/test SQLite) hem 'pg' (PostgreSQL) icin essiz kisit
 // ihlalini taniyan tek fonksiyon - db.js'teki "varsa olusturma" (yaris
 // durumuna karsi guvenli) kalibi bu ikisinin herhangi birinde calisir.
@@ -108,6 +114,7 @@ module.exports = {
   query,
   batch,
   testConnection,
+  close,
   isUniqueViolation,
   LOCAL_DB_PATH,
   DATA_DIR,

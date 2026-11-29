@@ -17,6 +17,7 @@ const { server, io, ready } = require('../index');
 
 test.after(async () => {
   await new Promise((resolve) => io.close(resolve));
+  await require('../db-adapter').close();
   for (const suffix of ['', '-wal', '-shm']) {
     try {
       fs.unlinkSync(process.env.DB_PATH + suffix);

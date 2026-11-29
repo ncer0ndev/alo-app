@@ -695,23 +695,26 @@ async function fetchMeteredIceServers() {
   }
   try {
     const url = `https://${appName}.metered.live/api/v1/turn/credentials?apiKey=${encodeURIComponent(apiKey)}`;
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw new Error(`metered ${res.status}`);
     const servers = await res.json();
     if (!Array.isArray(servers) || servers.length === 0) throw new Error('beklenmeyen yanit');
     meteredIceCache = { servers, fetchedAt: Date.now() };
     return servers;
   } catch (err) {
-    console.error('metered TURN kimlik bilgisi alinamadi:', err.message);
+    console.error('metered TURN kimlik bilgisi alinamadi; yedek baglanti ayarlari kullaniliyor.');
     // Eski onbellek varsa (suresi gecmis olsa da) tamamen sesiz kalmaktansa onu kullan.
     return meteredIceCache ? meteredIceCache.servers : null;
   }
 }
 
+const iceLimiter = rateLimit({ windowMs: 60 * 1000, max: 30, keyGenerator: req => String(req.userId), standardHeaders: true, legacyHeaders: false });
 app.get(
   '/api/ice-servers',
   requireAuth,
-  asyncRoute(async (_req, res) => {
+  iceLimiter,
+  asyncRoute(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const metered = await fetchMeteredIceServers();
     if (metered) {
       return res.json({ iceServers: metered });

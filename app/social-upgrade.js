@@ -199,14 +199,20 @@
   button.onclick = async () => {
     if (stream) return stop();
     if (starting || !socket?.connected || !currentRoomCode) return;
+    const startSocket = socket, startSocketId = socket.id, startRoom = currentRoomCode, generation = roomGeneration;
+    const current = () => socket === startSocket && socket?.connected && socket.id === startSocketId && currentRoomCode === startRoom && roomGeneration === generation;
+    let captured;
     starting = true;
     try {
       if (!await chooseSource()) return;
+      if (!current()) return;
       const [height, fps] = quality.value.split(':').map(Number);
-      const captured = await navigator.mediaDevices.getDisplayMedia({ video: { width: { ideal: Math.round(height * 16 / 9), max: Math.round(height * 16 / 9) }, height: { ideal: height, max: height }, frameRate: { ideal: fps, max: fps } }, audio: audioOption.querySelector('input').checked });
+      captured = await navigator.mediaDevices.getDisplayMedia({ video: { width: { ideal: Math.round(height * 16 / 9), max: Math.round(height * 16 / 9) }, height: { ideal: height, max: height }, frameRate: { ideal: fps, max: fps } }, audio: audioOption.querySelector('input').checked });
+      if (!current()) return;
       captured.getVideoTracks()[0].contentHint = fps === 60 ? 'motion' : 'detail';
       stream = captured;
-      const result = await new Promise(resolve => socket.timeout(5000).emit('screen-control', { action: 'start' }, (error, result) => resolve(error ? { error: 'Sunucu yanıt vermedi.' } : result)));
+      const result = await new Promise(resolve => startSocket.timeout(5000).emit('screen-control', { action: 'start' }, (error, result) => resolve(error ? { error: 'Sunucu yanıt vermedi.' } : result)));
+      if (!current() || stream !== captured) return;
       if (result?.error) { captured.getTracks().forEach(track => track.stop()); throw new Error(result.error); }
       stream = captured; video.srcObject = captured; video.muted = true; video.hidden = false;
       quality.disabled = true;
@@ -219,8 +225,14 @@
       captureTrack.onmute = () => { if (stream === captured) status.textContent = 'Cihaz ekran görüntüsünü duraklattı. Yayın izni korunuyor; ALO’ya dönünce tekrar kontrol edilecek.'; };
       captureTrack.onunmute = () => { if (stream === captured) status.textContent = 'Ekranın paylaşılıyor'; };
       button.textContent = 'Paylaşımı durdur'; status.textContent = 'Ekranın paylaşılıyor';
-    } catch (error) { stop(); status.textContent = error.message || 'Paylaşım başlatılamadı.'; }
-    finally { starting = false; }
+    } catch (error) { if (current()) { stop(); status.textContent = error.message || 'Paylaşım başlatılamadı.'; } }
+    finally {
+      if (captured && (!current() || stream !== captured)) {
+        captured.getTracks().forEach(track => track.stop());
+        if (stream === captured) stream = null;
+      }
+      starting = false;
+    }
   };
   video.onclick = () => video.play().catch(() => {});
   const pipButton = document.createElement('button');
@@ -306,6 +318,13 @@
     });
   });
   document.addEventListener('alo-network-restored', () => { for (const pc of peers.values()) void pc.aloRecovery?.recover(); });
+  document.addEventListener('alo-ice-servers-refreshed', () => {
+    for (const pc of peers.values()) {
+      if (pc.signalingState !== 'closed') {
+        try { pc.setConfiguration({ ...pc.getConfiguration(), iceServers }); } catch { /* Keep the active stream. */ }
+      }
+    }
+  });
   setInterval(() => {
     const inCommunityCall = !!currentRoomCode && currentRoomType === 'server-channel';
     dock.hidden = !inCommunityCall;

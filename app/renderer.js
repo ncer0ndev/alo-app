@@ -261,6 +261,8 @@ let socket = null;
 let localStream = null;
 let muted = false;
 let iceServers = DEFAULT_ICE_SERVERS;
+let iceServersRefreshedAt = 0;
+let micSwitchEpoch = 0;
 let pendingIncomingCall = null;
 let currentOutgoingCall = null;
 let callRequestPending = false;
@@ -544,6 +546,8 @@ function logout() {
     socket = null;
   }
   clearSession();
+  iceServers = DEFAULT_ICE_SERVERS;
+  iceServersRefreshedAt = 0;
   authUsernameInput.value = '';
   authPasswordInput.value = '';
   hideIncomingCall();
@@ -602,18 +606,36 @@ function showTab(tabName) {
 async function fetchIceServers() {
   try {
     const { token } = getSession();
+    if (!token) return;
     const res = await fetch(`${getServerUrl()}/api/ice-servers`, {
       headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10000),
     });
     if (!res.ok) return;
     const data = await res.json();
+    if (getSession().token !== token) return;
     if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
       iceServers = data.iceServers;
+      iceServersRefreshedAt = Date.now();
+      for (const pc of Object.values(peerConnections)) {
+        if (pc.signalingState !== 'closed') {
+          try { pc.setConfiguration({ ...pc.getConfiguration(), iceServers }); } catch { /* Keep the active connection. */ }
+        }
+      }
+      document.dispatchEvent(new Event('alo-ice-servers-refreshed'));
     }
   } catch {
     // varsayilan STUN ile devam edilir
   }
 }
+
+// Renew temporary TURN credentials for long-running desktop sessions, and
+// after phones resume from a suspended background tab. Active calls stay up.
+function refreshIceServersIfNeeded() {
+  if (getSession().token && Date.now() - iceServersRefreshedAt > 6 * 60 * 60 * 1000) void fetchIceServers();
+}
+setInterval(refreshIceServersIfNeeded, 60 * 60 * 1000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshIceServersIfNeeded(); });
 
 // ---- ayarlar sekmesi ----
 
@@ -716,19 +738,37 @@ async function populateDeviceLists() {
 }
 
 async function switchMicDevice(deviceId) {
+  const epoch = ++micSwitchEpoch;
+  const generation = roomGeneration;
+  const oldStream = localStream;
+  const oldTrack = oldStream?.getAudioTracks()[0];
+  const current = () => epoch === micSwitchEpoch && generation === roomGeneration && !!currentRoomCode;
+  let newStream;
+  const changed = [];
   try {
-    const newStream = await requestMicStream(deviceId);
+    newStream = await requestMicStream(deviceId);
+    if (!current()) return;
     const newTrack = newStream.getAudioTracks()[0];
+    if (!newTrack) throw new Error('missing audio track');
+    newTrack.enabled = oldTrack?.enabled ?? !muted;
     for (const pc of Object.values(peerConnections)) {
+      if (!current()) return;
+      if (pc.signalingState === 'closed') continue;
       const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
-      if (sender) await sender.replaceTrack(newTrack);
+      if (sender) { await sender.replaceTrack(newTrack); changed.push(sender); }
     }
-    if (localStream) localStream.getTracks().forEach((t) => t.stop());
+    if (!current()) return;
     localStream = newStream;
+    oldStream?.getTracks().forEach((t) => t.stop());
     applyMicMode();
     showToast('mikrofon değiştirildi', 'ok', 2500);
   } catch (err) {
-    showToast(microphoneErrorMessage(err), 'error');
+    if (current()) {
+      if (oldTrack?.readyState === 'live') await Promise.allSettled(changed.map(sender => sender.replaceTrack(oldTrack)));
+      showToast(microphoneErrorMessage(err), 'error');
+    }
+  } finally {
+    if (newStream && localStream !== newStream) newStream.getTracks().forEach(track => track.stop());
   }
 }
 
@@ -940,10 +980,19 @@ function toggleMute() {
 
 // ---- oda kodu / pano ----
 
+async function copyText(text, successMessage) {
+  try {
+    if (window.api) await window.api.copyToClipboard(text);
+    else await navigator.clipboard.writeText(text);
+    showToast(successMessage, 'ok', 2500);
+  } catch {
+    showToast('Kod kopyalanamadı. Tekrar dene veya kodu elle seçip kopyala.', 'error');
+  }
+}
+
 function copyRoomCode() {
   if (!currentRoomCode || currentRoomType === 'call') return;
-  if (window.api) window.api.copyToClipboard(currentRoomCode);
-  showToast('oda kodu panoya kopyalandı', 'ok', 2500);
+  return copyText(currentRoomCode, 'oda kodu panoya kopyalandı');
 }
 
 // ---- arkadaslar ----
@@ -1463,8 +1512,13 @@ async function flushPendingCandidates(peerId) {
 }
 
 async function handleSignal({ from, data }) {
+  if (!currentRoomCode || !socket?.connected) return;
+  const generation = roomGeneration;
+  const transport = socket;
+  const transportId = socket.id;
   try {
     let pc = peerConnections[from];
+    const current = () => generation === roomGeneration && socket === transport && socket?.connected && socket.id === transportId && peerConnections[from] === pc;
 
     if (data.sdp) {
       if (data.sdp.type === 'offer') {
@@ -1475,15 +1529,21 @@ async function handleSignal({ from, data }) {
         if (pc.aloIgnoreOffer) return;
         pc.aloOfferEpoch++;
         if (pc.signalingState !== 'stable') await pc.setLocalDescription({ type: 'rollback' });
+        if (!current()) return;
         await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+        if (!current()) return;
         await flushPendingCandidates(from);
+        if (!current()) return;
         const answer = await pc.createAnswer();
+        if (!current()) return;
         await pc.setLocalDescription(answer);
+        if (!current()) return;
         socket.emit('signal', { to: from, data: { sdp: pc.localDescription } });
       } else if (data.sdp.type === 'answer' && pc) {
         if (pc.signalingState !== 'have-local-offer') return;
         pc.aloIgnoreOffer = false;
         await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+        if (!current()) return;
         await flushPendingCandidates(from);
       }
     } else if (data.candidate) {
@@ -3322,8 +3382,7 @@ async function regenerateServerInvite() {
 
 function copyServerInvite() {
   if (!activeServerDetail?.inviteCode) return;
-  if (window.api) window.api.copyToClipboard(activeServerDetail.inviteCode);
-  showToast('davet kodu panoya kopyalandı', 'ok', 2500);
+  return copyText(activeServerDetail.inviteCode, 'davet kodu panoya kopyalandı');
 }
 
 async function setServerMemberRole(serverId, username, role) {
@@ -4333,6 +4392,8 @@ async function performRoomRejoin(attempt = 0) {
   if (!roomCode) return;
   const generation = roomGeneration;
   const transport = socket?.id;
+  await fetchIceServers();
+  if (currentRoomCode !== roomCode || roomGeneration !== generation || socket?.id !== transport || !socket?.connected) return;
   cleanupAllPeers();
   const channelMatch = currentRoomType === 'server-channel' && /^CH(\d+)$/.exec(roomCode);
   const result = channelMatch
@@ -4360,6 +4421,7 @@ async function performRoomRejoin(attempt = 0) {
   applyChatHistory(result.chatHistory);
   document.dispatchEvent(new CustomEvent('alo-room-rejoined'));
   for (const peer of result.existingPeers) {
+    if (currentRoomCode !== roomCode || roomGeneration !== generation || socket?.id !== transport) return;
     addParticipant(peer.id, peer.displayName, peer.avatarId);
     await callPeer(peer.id);
   }

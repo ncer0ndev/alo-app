@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer, clipboard } = require('electron');
+const { contextBridge, ipcRenderer } = require('electron');
 // Not: sandbox:true altinda preload'un kendi PTT_KEYS'i, main.js'in ayrica
 // require('./ptt-keys') ile okudugu ayni dosyadan; burada satir ici tutuluyor
 // cunku bu Electron surumunde sandboxlanmis preload icinde yerel dosyaya
@@ -19,7 +19,7 @@ contextBridge.exposeInMainWorld('api', {
   pttKeyOptions: PTT_KEYS,
 
   copyToClipboard: (text) => {
-    if (typeof text === 'string') clipboard.writeText(text);
+    return typeof text === 'string' ? ipcRenderer.invoke('copy-text', text) : Promise.reject(new Error('Invalid clipboard request'));
   },
 
   registerPttShortcut: (key) => {

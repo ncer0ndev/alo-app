@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, globalShortcut, shell, dialog, Menu, Tray, Notification, desktopCapturer, session, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, globalShortcut, shell, dialog, Menu, Tray, Notification, desktopCapturer, session, nativeImage, clipboard } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const { setupUpdater } = require('./updater');
 const path = require('path');
@@ -26,6 +26,11 @@ function runApp() {
   let backgroundPref = false;
   let isQuitting = false;
   ipcMain.handle('app-info', event => isTrustedSender(event) ? { version: app.getVersion(), packaged: app.isPackaged } : null);
+  ipcMain.handle('copy-text', async (event, text) => {
+    if (!isTrustedSender(event) || typeof text !== 'string' || text.length > 1024) throw new Error('Invalid clipboard request');
+    await clipboard.writeText(text);
+    return true;
+  });
   ipcMain.handle('check-app-update', async event => {
     if (!isTrustedSender(event) || !updaterCtl) return false;
     await updaterCtl.check(true); return true;

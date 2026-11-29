@@ -5,7 +5,50 @@ sunucusu (`server/`) olan bir sesli sohbet uygulaması: hesaplar, arkadaşlıkla
 birebir aramalar, topluluklar (metin/ses kanalları, roller, moderasyon) ve
 kalıcı mesaj geçmişi içerir.
 
-## Veritabanı
+## ExpressTURN bağlantısı
+
+Canlı sunucu sabit TURN yapılandırmasını kullanır. Sunucuda `TURN_URL`,
+`TURN_USERNAME`, `TURN_CREDENTIAL` ayarlanır. ExpressTURN Free için URL:
+`turn:free.expressturn.com:3478?transport=udp,turn:free.expressturn.com:3478?transport=tcp`.
+Kullanıcı adı ve şifre yalnızca sunucunun gizli ortam ayarlarına konur.
+`METERED_APP_NAME` ve `METERED_API_KEY` tanımlıysa eski sağlayıcı öncelikli
+olduğundan ExpressTURN geçişinde bu iki ayar kullanılmamalıdır.
+
+Free plan 1.000 GB/ay ve 3478 TCP/UDP sunar; 80/443 ve TURNS desteği ücretli
+plana aittir. Kurulum, gerçek bağlantının başarılı olduğu anlamına gelmez:
+farklı ağlardaki iki istemciyle ses/paylaşım ve `relay` bağlantısı ayrıca
+kontrol edilmelidir. Ayar değişince eski istemciler yeniden açılmalıdır.
+Yeni istemci bağlantı ayarlarını periyodik yeniler ve yeniden bağlanmadan
+önce sunucudan tekrar alır. Cloudflare geçişi kart gereksinimi nedeniyle
+iptal edilmiştir; Cloudflare anahtarları kullanılmaz.
+
+### Ücret çıkabilecek hizmetler — 29 Kasım 2026 kod denetimi
+
+ExpressTURN Free ve Render Free web servis planı panelde görüldü. Diğer hesapların faturalandırması incelenmedi; aşağıdakiler gerçek fatura veya aktif plan
+tespiti değildir. Ücretsiz kota, otomatik ücret kesilmeyeceği garantisi değildir.
+
+| Hizmet | ALO'daki işlevi | Kontrol edilecek sınır |
+| --- | --- | --- |
+| ExpressTURN | Güncel ses/paylaşım bağlantı aracısı | Free: 1.000 GB/ay, TCP/UDP 3478. Kart eklenmedi; ücretsiz plan etkin. |
+| Metered | Eski TURN sağlayıcısı | Canlı geçiş bitene kadar kullanım sürebilir; eski credential ve otomatik yükleme ayrı kontrol edilmeli. |
+| Render | API, Socket.IO ve mobil web | Web servis planı, dış trafik, derleme kullanımı ve varsa kalıcı disk. |
+| PostgreSQL sağlayıcısı | Hesaplar, arkadaşlar, mesajlar, topluluklar | `DATABASE_URL` hedefinin planı/depolaması/yedekleri. Render ücretsiz Postgres 30 günlüktür. |
+| Cloudinary | Yüklenen avatar ve banner'lar | Ücretsiz 25 kredi; depolama, dönüşüm ve trafik aynı krediden tüketir. Hazır yerel avatarlar Cloudinary gerektirmez. |
+| Brevo | Doğrulama ve şifre sıfırlama e-postaları | Ücretsiz 300 e-posta/gün; ücretli plan/ek özellik seçimi. |
+| Resend | Brevo yoksa kullanılan alternatif e-posta hizmeti | Ücretsiz 3.000/ay, en fazla 100/gün. `BREVO_API_KEY` varsa Resend kullanılmaz. |
+| GitHub Actions | Windows/Mac sürüm paketleri | Public repo ve standart runner kullanımı ücretsiz; özel repo, depolama ve farklı runner türlerinin sınırları kontrol edilmeli. |
+| Eski Turso hesabı | Yalnızca elle veri taşıma betiğinde kaynak | Güncel uygulama Turso bulutuna bağlanmıyor; eski abonelik varsa kod değişikliği iptal etmez. |
+
+Kaynaklar:
+[ExpressTURN](https://www.expressturn.com/),
+[Render ücretsiz sınırlar](https://render.com/docs/free),
+[Render trafik](https://render.com/docs/outbound-bandwidth),
+[Cloudinary](https://cloudinary.com/pricing),
+[Brevo](https://help.brevo.com/hc/en-us/articles/208589409-About-Brevo-s-pricing-plans),
+[Resend](https://resend.com/pricing),
+[GitHub Actions](https://docs.github.com/en/actions/concepts/billing-and-usage).
+
+## Veritabanı kurulumu
 
 Sunucu tek bir sorgu kod tabanını (`server/db.js`) iki farklı motora karşı
 çalıştırır - bkz. `server/db-adapter.js`:
@@ -35,8 +78,9 @@ LOGLANMADAN anlaşılır bir hata basılıp süreç sonlanır - hiçbir otomatik
 
 ### Render'da PostgreSQL ile deploy
 
-1. Render Dashboard'da bir **PostgreSQL** instance'ı oluşturun (ücretsiz
-   katman yeterlidir).
+1. Kalıcı bir **PostgreSQL** instance'ı kullanın. Render'ın ücretsiz Postgres
+   veritabanı 30 gün sonra sona erer; uzun süreli ücretsiz depolama değildir.
+   Mevcut veritabanını silmeyin veya bağlantısını boş bir veritabanına çevirmeyin.
 2. Web servisinizin ortam değişkenlerine, Postgres instance'ının **Internal
    Database URL** değerini `DATABASE_URL` olarak ekleyin (aynı Render
    bölgesindeyse internal URL SSL gerektirmez ve daha hızlıdır; dışarıdan

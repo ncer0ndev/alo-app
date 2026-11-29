@@ -11,7 +11,7 @@ function fixture(room, type) {
     currentRoomCode: room, currentRoomType: type,
     roomGeneration: 0, roomRecovery: null, roomRejoinTimer: null, socket: { id: 'local-socket', connected: true },
     clearTimeout() {}, setTimeout() { return 1; },
-    restoreCallMicrophone: async () => true,
+    restoreCallMicrophone: async () => true, fetchIceServers: async () => {},
     teardownCurrentRoomState() { context.currentRoomCode = null; },
     cleanupAllPeers() {}, renderParticipants() {}, applyChatHistory() {},
     joinRoomAck: async code => { calls.push(['room', code]); return { existingPeers: [] }; },
@@ -50,8 +50,25 @@ test('concurrent reconnect requests share one room join', async () => {
   let finish, calls = 0;
   f.context.emitWithTimeout = () => { calls++; return new Promise(resolve => { finish = resolve; }); };
   const first = f.context.rejoinAfterReconnect(); const second = f.context.rejoinAfterReconnect();
+  await new Promise(setImmediate);
   assert.equal(calls, 1); assert.equal(first, second);
   finish({ existingPeers: [] }); await first;
+});
+
+test('leaving while TURN settings refresh does not rejoin the old room', async () => {
+  const f = fixture('CH42', 'server-channel'); let finish;
+  f.context.fetchIceServers = () => new Promise(resolve => { finish = resolve; });
+  const pending = f.context.rejoinAfterReconnect();
+  f.context.roomGeneration++; f.context.currentRoomCode = null;
+  finish(); await pending; assert.equal(f.calls.length, 0);
+});
+
+test('leaving during peer negotiation does not create further old-room peers', async () => {
+  const f = fixture('CH42', 'server-channel'); const dialed = [];
+  f.context.emitWithTimeout = async () => ({ existingPeers: [{ id: 'first' }, { id: 'second' }] });
+  f.context.addParticipant = () => {};
+  f.context.callPeer = async id => { dialed.push(id); f.context.roomGeneration++; f.context.currentRoomCode = null; };
+  await f.context.rejoinAfterReconnect(); assert.deepEqual(dialed, ['first']);
 });
 test('transport timeout keeps call context while a removed room tears it down', async () => {
   const f = fixture('CH42', 'server-channel');

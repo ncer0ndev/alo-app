@@ -14,7 +14,7 @@ const messages = [], invalidated = [];
 const recovery = createRecovery({ db, publicUrl: 'https://alo.example', sendMail: async mail => messages.push(mail), invalidateSessions: id => invalidated.push(id) });
 const tokenFrom = mail => new URLSearchParams(new URL(mail.text.split('\n')[1]).hash.slice(1)).get('token');
 test.before(() => db.init());
-test.after(() => { for (const suffix of ['', '-wal', '-shm']) { try { fs.unlinkSync(process.env.DB_PATH + suffix); } catch {} } });
+test.after(async () => { await adapter.close(); for (const suffix of ['', '-wal', '-shm']) { try { fs.unlinkSync(process.env.DB_PATH + suffix); } catch {} } });
 
 test('existing account verifies email and resets password with one-time hashed tokens', async () => {
   const id = await db.createUser('recoveryUser', await bcrypt.hash('oldpassword', 10));

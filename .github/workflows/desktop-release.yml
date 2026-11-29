@@ -7,6 +7,19 @@ concurrency:
   group: desktop-release
   cancel-in-progress: false
 jobs:
+  server-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci
+        working-directory: server
+      - run: node --test --test-concurrency=1 test/*.test.js
+        working-directory: server
   build:
     strategy:
       fail-fast: false
@@ -28,7 +41,7 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - run: npm ci
         working-directory: app
-      - run: node --test test/updater.test.js test/experience.test.js test/call-health.test.js test/peer-recovery.test.js test/rejoin.test.js test/microphone.test.js
+      - run: node --test test/*.test.js
         working-directory: app
       - run: npm run ${{ matrix.command }}
         working-directory: app
@@ -45,7 +58,7 @@ jobs:
             app/dist/latest*.yml
           if-no-files-found: error
   publish:
-    needs: build
+    needs: [build, server-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write
