@@ -55,9 +55,21 @@ test('direct call requires consent, excludes third parties, and handles cancella
   assert.equal(aJoin.roomType,'call');
   assert.equal(bJoin.ok,true);
   assert.ok((await emit(c.socket,'join-friend-room',{targetUsername:a.username})).error);
+  // A transport loss should allow the accepted participant back without
+  // opening the private room to a third party or ending the other side's call.
+  const dropped = event(b.socket, 'peer-left');
+  a.socket.io.engine.close();
+  assert.equal((await dropped).reconnecting, true);
+  const resumed = connect(base, { auth: { token: jwt.sign({ userId:a.userId, username:a.username }, process.env.JWT_SECRET) }, reconnection:false, forceNew:true });
+  sockets.push(resumed);
+  await event(resumed, 'authenticated');
+  const restored = await emit(resumed, 'join-room', {roomCode});
+  assert.equal(restored.ok, true);
+  assert.equal(restored.existingPeers[0].id, b.socket.id);
+  assert.ok((await emit(c.socket, 'join-room', {roomCode})).error);
   const left = event(b.socket,'peer-left');
-  a.socket.emit('leave-room');
-  await left;
+  resumed.emit('leave-room');
+  assert.equal((await left).reconnecting, false);
   b.socket.emit('leave-room');
   // A fresh connection bypasses the per-socket cooldown for the next scenario.
   const token = jwt.sign({userId:a.userId,username:a.username},process.env.JWT_SECRET);

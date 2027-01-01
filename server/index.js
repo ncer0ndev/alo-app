@@ -354,7 +354,7 @@ function refreshOwnerRoomStatus(room) {
 setInterval(() => {
   const now = Date.now();
   for (const [code, room] of rooms) {
-    if (room.members.size === 0 && now - room.createdAt > ABANDONED_ROOM_MS) rooms.delete(code);
+    if (room.members.size === 0 && !(room.rejoinExpiry > now) && now - room.createdAt > ABANDONED_ROOM_MS) rooms.delete(code);
   }
 }, 30_000).unref();
 
@@ -1959,7 +1959,7 @@ io.on('connection', (socket) => {
     notifyCommunityPresence(userId, username, true).catch((err) => console.error(err.message));
   }
 
-  function leaveCurrentRoom() {
+  function leaveCurrentRoom(transient = false) {
     if (!socket.data.currentRoom) return;
     const room = rooms.get(socket.data.currentRoom);
     if (room) {
@@ -1969,11 +1969,19 @@ io.on('connection', (socket) => {
       }
       room.members.delete(socket.id);
       publishServerChannelCount(room);
-      socket.to(socket.data.currentRoom).emit('peer-left', { id: socket.id });
+      const reconnecting = transient && room.type === 'call';
+      socket.to(socket.data.currentRoom).emit('peer-left', { id: socket.id, reconnecting });
       if (room.ownerUserId && ownerActiveRoom.get(room.ownerUserId) === socket.data.currentRoom && !isOwnerInRoom(room)) {
         ownerActiveRoom.delete(room.ownerUserId);
       }
-      cleanupEmptyRoom(socket.data.currentRoom);
+      const code = socket.data.currentRoom;
+      if (transient && !room.members.size && (room.type === 'room' || reconnecting)) {
+        // Retain an empty room briefly if all participants lost transport together.
+        const expiry = room.rejoinExpiry = Date.now() + 30000;
+        setTimeout(() => {
+          if (rooms.get(code) === room && room.rejoinExpiry === expiry) cleanupEmptyRoom(code);
+        }, 30000).unref();
+      } else cleanupEmptyRoom(code);
       refreshOwnerRoomStatus(room);
     }
     socket.leave(socket.data.currentRoom);
@@ -2531,8 +2539,8 @@ io.on('connection', (socket) => {
     notifyCommunityGameStatus(userId, username, clean || null, since).catch((err) => console.error(err.message));
   });
 
-  socket.on('disconnect', () => {
-    leaveCurrentRoom();
+  socket.on('disconnect', reason => {
+    leaveCurrentRoom(['transport close', 'transport error', 'ping timeout'].includes(reason));
 
     for (const [roomCode, call] of pendingCalls) {
       if (call.callerSocketId === socket.id) {

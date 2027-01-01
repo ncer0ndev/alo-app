@@ -11,11 +11,11 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self' https://alo-app.onrender.com wss://alo-app.onrender.com; img-src 'self' data: https://alo-app.onrender.com https://res.cloudinary.com; media-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none';" />
   <title>ALO</title>
   <link rel="icon" type="image/x-icon" href="assets/icon.ico" />
-  <script src="theme-init.js?v=20261129b"></script>
-  <link rel="stylesheet" href="fonts/fonts.css?v=20261129b" />
-  <link rel="stylesheet" href="styles.css?v=20261129b" />
-  <link rel="stylesheet" href="avatars.css?v=20261129b" />
-  <link rel="stylesheet" href="modern-ui.css?v=20261129b" />
+  <script src="theme-init.js?v=1.11.0"></script>
+  <link rel="stylesheet" href="fonts/fonts.css?v=1.11.0" />
+  <link rel="stylesheet" href="styles.css?v=1.11.0" />
+  <link rel="stylesheet" href="avatars.css?v=1.11.0" />
+  <link rel="stylesheet" href="modern-ui.css?v=1.11.0" />
 </head>
 <body>
   <div id="boot-overlay" class="update-overlay" role="status" aria-live="polite">
@@ -310,8 +310,23 @@
             <select id="mic-select"></select>
           </label>
 
-          <div class="level-meter"><div id="mic-level-bar" class="level-fill"></div></div>
-          <button id="mic-test-btn" class="btn btn-ghost btn-block">[ MİKROFONU TEST ET ]</button>
+          <section class="voice-studio" aria-label="Mikrofon ayarları">
+            <div class="voice-line">
+              <label for="mic-gain">Mikrofon seviyesi</label>
+              <output id="mic-gain-value" for="mic-gain">100%</output>
+              <button id="mic-reset" class="btn btn-ghost" type="button">Sıfırla</button>
+            </div>
+            <input id="mic-gain" type="range" min="0" max="200" step="1" value="100" />
+            <div class="voice-scale"><span>0%</span><span>100%</span><span>200%</span></div>
+            <div class="voice-line"><span>Çıkış seviyesi</span><span id="mic-db">— dBFS</span></div>
+            <div class="voice-meter"><div id="mic-level-bar"></div></div>
+            <div class="voice-actions">
+              <button id="mic-test-btn" type="button" class="btn">Mikrofonu test et</button>
+              <button id="mic-calibrate" type="button" class="btn btn-ghost">Otomatik ayarla</button>
+              <button id="mic-listen" type="button" class="btn btn-ghost" aria-pressed="false">Kendimi dinle</button>
+            </div>
+            <p class="hint-text">Yüksek sesler otomatik sınırlandırılır. Kendini dinlerken yankıyı önlemek için kulaklık kullan.</p>
+          </section>
 
           <div class="section-header">// hoparlör</div>
           <label class="field">
@@ -701,23 +716,24 @@
     </div>
   </main>
 
-  <script src="vendor/socket.io.min.js?v=20261129b"></script>
-  <script src="avatar-catalog.js?v=20261129b"></script>
-  <script src="avatars.js?v=20261129b"></script>
-  <script src="banner-catalog.js?v=20261129b"></script>
-  <script src="banners.js?v=20261129b"></script>
-  <script src="experience.js?v=20261129b"></script>
-  <script src="call-health.js?v=20261129b"></script>
-  <script src="renderer.js?v=20261129b"></script>
-  <script src="modern-ui.js?v=20261129b"></script>
-  <link rel="stylesheet" href="social-upgrade.css?v=20261129b">
-  <script src="social-upgrade.js?v=20261129b"></script>
-  <script src="setup.js?v=20261129b"></script>
-  <link rel="stylesheet" href="mobile.css?v=20261129b" />
-  <script src="mobile.js?v=20261129b"></script>
-  <script src="account.js?v=20261129b"></script>
-  <link rel="stylesheet" href="call-experience.css?v=20261129b" />
-  <script src="call-experience.js?v=20261129b"></script>
+  <script src="vendor/socket.io.min.js?v=1.11.0"></script>
+  <script src="avatar-catalog.js?v=1.11.0"></script>
+  <script src="avatars.js?v=1.11.0"></script>
+  <script src="banner-catalog.js?v=1.11.0"></script>
+  <script src="banners.js?v=1.11.0"></script>
+  <script src="experience.js?v=1.11.0"></script>
+  <script src="call-health.js?v=1.11.0"></script>
+  <script src="voice-audio.js?v=1.11.0"></script>
+  <script src="renderer.js?v=1.11.0"></script>
+  <script src="modern-ui.js?v=1.11.0"></script>
+  <link rel="stylesheet" href="social-upgrade.css?v=1.11.0">
+  <script src="social-upgrade.js?v=1.11.0"></script>
+  <script src="setup.js?v=1.11.0"></script>
+  <link rel="stylesheet" href="mobile.css?v=1.11.0" />
+  <script src="mobile.js?v=1.11.0"></script>
+  <script src="account.js?v=1.11.0"></script>
+  <link rel="stylesheet" href="call-experience.css?v=1.11.0" />
+  <script src="call-experience.js?v=1.11.0"></script>
 
 </body>
 </html>

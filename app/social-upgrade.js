@@ -146,6 +146,7 @@
       onExhausted: () => { status.textContent = 'Görüntü bağlantısı toparlanamadı. Görüşme panelinden Yeniden bağlan seçeneğini dene.'; },
     });
     pc.onconnectionstatechange = () => pc.aloRecovery.changed();
+    pc.aloRecovery.changed();
     if (stream) stream.getTracks().forEach(track => {
       const sender = pc.addTrack(track, stream);
       if (track.kind === 'video') {
@@ -158,7 +159,9 @@
     return pc;
   }
   async function offerScreen(id, pc, restart = false) {
-    if (pc.aloMakingOffer || pc.signalingState !== 'stable') return false;
+    if (restart && !pc.aloMakingOffer && pc.signalingState === 'have-local-offer')
+      await pc.setLocalDescription({ type: 'rollback' });
+    if (pc.aloMakingOffer || pc.signalingState !== 'stable' || peers.get(id) !== pc) return false;
     pc.aloMakingOffer = true;
     try {
       const offer = await pc.createOffer(restart ? { iceRestart: true } : undefined);
@@ -317,7 +320,12 @@
       else { recoveringShare = false; status.textContent = 'Ekran paylaşımı yeniden bağlandı'; }
     });
   });
-  document.addEventListener('alo-network-restored', () => { for (const pc of peers.values()) void pc.aloRecovery?.recover(); });
+  document.addEventListener('alo-network-restored', event => {
+    for (const pc of peers.values()) {
+      if (event.detail?.manual || ['failed', 'disconnected'].includes(pc.connectionState))
+        void pc.aloRecovery?.recover(!!event.detail?.manual);
+    }
+  });
   document.addEventListener('alo-ice-servers-refreshed', () => {
     for (const pc of peers.values()) {
       if (pc.signalingState !== 'closed') {

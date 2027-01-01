@@ -236,7 +236,12 @@ const micTestFeedback = document.createElement('p');
 micTestFeedback.className = 'mic-test-feedback';
 micTestFeedback.setAttribute('role', 'status');
 micTestFeedback.textContent = 'Testi başlatıp normal sesle konuş. Görüşmedeysen mevcut mikrofon ve susturma ayarın geçerlidir.';
-micTestBtn.after(micTestFeedback);
+micTestBtn.closest('.voice-actions').after(micTestFeedback);
+const micGain = document.getElementById('mic-gain');
+const micValue = document.getElementById('mic-gain-value');
+const micDb = document.getElementById('mic-db');
+const listenBtn = document.getElementById('mic-listen');
+const calibrateBtn = document.getElementById('mic-calibrate');
 const themeRadios = document.querySelectorAll('input[name="theme-select"]');
 const themeOptionsGroup = document.querySelector('.theme-options');
 const uiModeToggle = document.getElementById('ui-mode-toggle');
@@ -285,12 +290,16 @@ const seenServerMessageIds = new Set();
 let pendingRoomSwitch = null;
 let myCurrentGame = null;
 let joining = false;
+let callGraceTimer = null;
 let lastCallAttemptAt = 0;
 let audioContext = null;
 let vadRafId = null;
 let vadLastActiveTime = 0;
 let speakingRafId = null;
-let levelMeterCtx = null;
+let micGraph = null;
+let testGraph = null;
+let monitorAudio = null;
+let calibrating = false;
 let levelMeterRafId = null;
 let levelMeterTempStream = null;
 let levelMeterTimer = null;
@@ -301,26 +310,74 @@ const peerConnections = {};
 let roomGeneration = 0;
 let roomRecovery = null;
 let roomRejoinTimer = null;
+let roomJoinFailed = false;
 let microphoneRecovery = null;
 const audioElements = {};
 const participantNames = {};
-const participantVolumes = {};
+const participantVolumes = Object.create(null);
 function savedParticipantVolume(name) {
   const value = Number(localStorage.getItem(`alo-volume:${getSession().username}:${name}`) ?? 100);
-  return Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 100;
+  return Number.isFinite(value) ? Math.max(0, Math.min(200, value)) : 100;
 }
 
 function getPeerIdForUsername(username) {
   return Object.keys(participantNames).find((id) => participantNames[id] === username);
 }
 
-function applyParticipantVolume(id, name) {
-  const audio = audioElements[id];
-  if (audio) {
-    audio.volume = (participantVolumes[name] ?? savedParticipantVolume(name)) / 100;
-    audio.muted = localStorage.getItem(`alo-muted:${getSession().username}:${name}`) === 'true';
+function participantMuted(name) {
+  return localStorage.getItem(`alo-muted:${getSession().username}:${name}`) === 'true';
+}
+
+function setParticipantVolume(name, value) {
+  participantVolumes[name] = Number(value);
+  localStorage.setItem(`alo-volume:${getSession().username}:${name}`, value);
+  for (const [id, participant] of Object.entries(participantNames)) {
+    if (participant === name) applyParticipantVolume(id, name);
+  }
+  for (const slider of document.querySelectorAll('input.volume-slider')) {
+    if (slider.dataset.person === name) {
+      slider.value = value;
+      slider.title = value + '%';
+    }
   }
 }
+
+function applyParticipantVolume(id, name) {
+  const audio = audioElements[id];
+  if (!audio) return;
+  const percent = participantVolumes[name] ?? savedParticipantVolume(name);
+  audio.muted = muteAllBtn.dataset.state === 'muted' || participantMuted(name);
+  audio.volume = Math.min(1, percent / 100);
+  const entry = peerAnalysers[id];
+  if (!entry) return;
+  if (percent > 100 && !entry.boost) {
+    try {
+      const fx = window.aloAudio.chain(entry.ctx, percent);
+      const dest = entry.ctx.createMediaStreamDestination();
+      entry.analyser.connect(fx.gain);
+      fx.limiter.connect(dest);
+      // Chromium needs a playing media element to keep decoding remote RTP
+      // when the audible element is switched to the processed stream.
+      const decoder = new Audio();
+      decoder.muted = true;
+      decoder.srcObject = entry.stream;
+      entry.boost = { fx, dest, decoder };
+    } catch { showToast('Bu cihazda %100 üzeri ses kullanılamıyor.', 'error'); return; }
+  }
+  if (percent > 100) {
+    const { decoder, fx } = entry.boost;
+    if (decoder.paused) decoder.play().catch(() => document.dispatchEvent(new CustomEvent('alo-playback-blocked')));
+    fx.set(percent);
+    if (entry.ctx.state !== 'running') void entry.ctx.resume().catch(() => {});
+  }
+  if (percent <= 100 && entry.boost) entry.boost.decoder.pause();
+  const stream = percent > 100 ? entry.boost.dest.stream : entry.stream;
+  if (audio.srcObject !== stream) {
+    audio.srcObject = stream;
+    audio.play().catch(() => document.dispatchEvent(new CustomEvent('alo-playback-blocked')));
+  }
+}
+
 const pendingCandidates = {};
 const peerAnalysers = {};
 
@@ -466,6 +523,7 @@ function applyUiMode(mode) {
 }
 
 function showScreen(screen) {
+  if (screen !== joinScreen && (levelMeterStarting || levelMeterRafId)) stopLevelMeter('Test durduruldu.');
   const communityMain = document.querySelector('#community-area .community-main');
   const embedded = screen === roomScreen && currentRoomType === 'server-channel' && activeServerDetail?.id === currentChannelServerId;
   communityMain.classList.toggle('voice-stage-open', embedded);
@@ -545,6 +603,7 @@ function logout() {
     socket.disconnect();
     socket = null;
   }
+  for (const name of Object.keys(participantVolumes)) delete participantVolumes[name];
   clearSession();
   iceServers = DEFAULT_ICE_SERVERS;
   iceServersRefreshedAt = 0;
@@ -579,6 +638,7 @@ function logout() {
 // ---- sekmeler ----
 
 function showTab(tabName) {
+  if (tabName !== 'settings') stopLevelMeter();
   // Header shortcuts are also visible outside the home workspace.
   if (tabName === 'settings' || tabName === 'profile') {
     if (!communityArea.classList.contains('hidden')) enterHomeMode();
@@ -662,6 +722,7 @@ function initSettingsTab() {
     radio.checked = radio.value === settings.micMode;
   });
   vadSensitivitySlider.value = settings.vadSensitivity;
+  displayMicGain(savedMicGain());
 
   if (pttKeySelect.options.length === 0) {
     PTT_KEY_OPTIONS.forEach((key) => {
@@ -737,120 +798,198 @@ async function populateDeviceLists() {
   if (settings.speakerDeviceId) speakerSelect.value = settings.speakerDeviceId;
 }
 
-async function switchMicDevice(deviceId) {
+function savedMicGain() {
+  const value = Number(localStorage.getItem('micGain') ?? 100);
+  return Number.isFinite(value) ? Math.max(0, Math.min(200, value)) : 100;
+}
+function displayMicGain(value) {
+  micGain.value = String(value);
+  micValue.textContent = value + '%';
+}
+function setMicGain(value) {
+  displayMicGain(value);
+  saveSetting('micGain', value);
+  micGraph?.set(value);
+  testGraph?.set(value);
+}
+
+async function switchMicDevice(deviceId, recovery = false) {
   const epoch = ++micSwitchEpoch;
   const generation = roomGeneration;
   const oldStream = localStream;
-  const oldTrack = oldStream?.getAudioTracks()[0];
   const current = () => epoch === micSwitchEpoch && generation === roomGeneration && !!currentRoomCode;
-  let newStream;
-  const changed = [];
+  let next;
   try {
-    newStream = await requestMicStream(deviceId);
-    if (!current()) return;
-    const newTrack = newStream.getAudioTracks()[0];
-    if (!newTrack) throw new Error('missing audio track');
-    newTrack.enabled = oldTrack?.enabled ?? !muted;
-    for (const pc of Object.values(peerConnections)) {
-      if (!current()) return;
-      if (pc.signalingState === 'closed') continue;
-      const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
-      if (sender) { await sender.replaceTrack(newTrack); changed.push(sender); }
-    }
-    if (!current()) return;
-    localStream = newStream;
-    oldStream?.getTracks().forEach((t) => t.stop());
-    applyMicMode();
-    showToast('mikrofon değiştirildi', 'ok', 2500);
+    next = await requestMicStream(deviceId, false);
+    if (!current()) return false;
+    const track = next.getAudioTracks()[0];
+    if (!track || track.readyState !== 'live') throw new Error('missing audio track');
+    track.enabled = !muted;
+    const graph = micGraph;
+    if (!graph) throw new Error('missing microphone graph');
+    // Only the input changes. All senders retain the same gated track.
+    const previousGate = graph.track.enabled;
+    graph.track.enabled = false;
+    try { graph.replace(next); }
+    catch (err) { graph.track.enabled = !muted && previousGate; throw err; }
+    localStream = next;
+    oldStream?.getTracks().forEach(t => t.stop());
+    watchMicTrack(track);
+    vadLastActiveTime = -Infinity;
+    const mode = getSettings().micMode;
+    applyTrackEnabledState(mode === 'always' || (mode === 'ptt' && pttToggleState));
+    saveMicDevice(fallbackCaptures.has(next) ? '' : deviceId);
+    if (!recovery && !fallbackCaptures.has(next)) showToast('Mikrofon değiştirildi.', 'ok', 2500);
+    return true;
   } catch (err) {
     if (current()) {
-      if (oldTrack?.readyState === 'live') await Promise.allSettled(changed.map(sender => sender.replaceTrack(oldTrack)));
+      micSelect.value = getSettings().micDeviceId;
       showToast(microphoneErrorMessage(err), 'error');
     }
+    return false;
   } finally {
-    if (newStream && localStream !== newStream) newStream.getTracks().forEach(track => track.stop());
+    if (next && localStream !== next) next.getTracks().forEach(t => t.stop());
   }
 }
 
-// ---- mikrofon seviye testi (canli gorusmeden bagimsiz) ----
-
-function stopLevelMeter() {
-  levelMeterEpoch++;
-  clearTimeout(levelMeterTimer); levelMeterTimer = null;
-  if (levelMeterRafId) cancelAnimationFrame(levelMeterRafId);
-  levelMeterRafId = null;
-  if (levelMeterCtx) {
-    levelMeterCtx.close();
-    levelMeterCtx = null;
-  }
-  if (levelMeterTempStream) {
-    levelMeterTempStream.getTracks().forEach((t) => t.stop());
-    levelMeterTempStream = null;
-  }
-  micLevelBar.style.width = '0%';
-  micTestBtn.textContent = '[ MİKROFONU TEST ET ]';
-  micTestFeedback.textContent = localStream ? 'Test durduruldu. Görüşme ayarın değişmedi.' : 'Test durduruldu. Test için açılan mikrofon serbest bırakıldı.';
-}
-
-async function toggleLevelMeter() {
-  if (levelMeterRafId) {
+function watchMicTrack(track) {
+  track.onended = () => {
+    if (!currentRoomCode || track !== localStream?.getAudioTracks()[0]) return;
+    micGraph.track.enabled = false;
     stopLevelMeter();
+    void restoreCallMicrophone().then(ok => {
+      if (!ok && currentRoomCode && track === localStream?.getAudioTracks()[0])
+        showToast('Mikrofon durdu. Görüşme panelinden devam ettirebilirsin.', 'error');
+    });
+  };
+}
+
+// ---- mikrofon seviye testi ----
+function stopLevelMeter(message) {
+  levelMeterEpoch++;
+  clearTimeout(levelMeterTimer);
+  if (levelMeterRafId) cancelAnimationFrame(levelMeterRafId);
+  levelMeterRafId = levelMeterTimer = null;
+  if (monitorAudio) {
+    monitorAudio.pause();
+    monitorAudio.srcObject = null;
+    monitorAudio = null;
+  }
+  testGraph?.close();
+  testGraph = null;
+  levelMeterTempStream?.getTracks().forEach(t => t.stop());
+  levelMeterTempStream = null;
+  levelMeterStarting = calibrating = false;
+  micLevelBar.style.width = '0%';
+  micDb.textContent = '— dBFS';
+  micTestBtn.textContent = 'Mikrofonu test et';
+  listenBtn.textContent = 'Kendimi dinle';
+  listenBtn.setAttribute('aria-pressed', 'false');
+  micGain.disabled = calibrateBtn.disabled = listenBtn.disabled = false;
+  if (message) micTestFeedback.textContent = message;
+  else micTestFeedback.textContent = 'Normal sesle konuş. Test 15 saniye, otomatik ayarlama 6 saniye sürer.';
+}
+
+async function startMicTest(kind, deviceId = getSettings().micDeviceId, changing = false) {
+  stopLevelMeter();
+  if (muted && currentRoomCode) {
+    micTestFeedback.textContent = 'Mikrofonun kapalı. Test için önce mikrofonunu aç.';
     return;
   }
-  if (levelMeterStarting) return;
-  levelMeterStarting = true; micTestBtn.disabled = true;
   const epoch = levelMeterEpoch;
+  levelMeterStarting = true;
+  levelMeterTimer = setTimeout(() => stopLevelMeter('Mikrofon zamanında başlatılamadı. Tekrar dene.'), 20000);
+  micTestBtn.textContent = 'Testi durdur';
+  micTestFeedback.textContent = 'Mikrofon hazırlanıyor…';
+  calibrating = kind === 'calibrate';
+  micGain.disabled = calibrateBtn.disabled = listenBtn.disabled = calibrating;
   try {
-
-  let stream = localStream;
-  if (!stream) {
-    const settings = getSettings();
-    try {
-      stream = await requestMicStream(settings.micDeviceId);
-    } catch (err) {
-      showToast(microphoneErrorMessage(err), 'error');
-      return;
+    let graph = micGraph;
+    if (!graph) {
+      const stream = await requestMicStream(deviceId, false);
+      if (epoch !== levelMeterEpoch) { stream.getTracks().forEach(t => t.stop()); return; }
+      levelMeterTempStream = stream;
+      graph = testGraph = window.aloAudio.create(stream, savedMicGain());
+      graph.track.enabled = true;
+      if (changing || fallbackCaptures.has(stream)) saveMicDevice(fallbackCaptures.has(stream) ? '' : deviceId);
     }
-    levelMeterTempStream = stream;
+    if (kind === 'listen') {
+      const audio = monitorAudio = new Audio();
+      audio.volume = 0.45;
+      audio.srcObject = graph.stream;
+      listenBtn.setAttribute('aria-pressed', 'true');
+      listenBtn.textContent = 'Dinlemeyi durdur';
+      const sink = getSettings().speakerDeviceId;
+      if (sink && audio.setSinkId) await audio.setSinkId(sink);
+      if (epoch !== levelMeterEpoch) return;
+      await audio.play();
+    }
+    await graph.resume();
+    if (epoch !== levelMeterEpoch) return;
+    levelMeterStarting = false;
+    const frames = [];
+    const started = performance.now();
+    let feedbackAt = -1000, sampled = -100;
+    const finish = () => {
+      if (epoch !== levelMeterEpoch) return;
+      if (calibrating) {
+        const value = window.aloAudio.calibrate(frames);
+        if (value === null) return stopLevelMeter('Yeterli konuşma algılanmadı. Normal sesle tekrar dene.');
+        setMicGain(value);
+        stopLevelMeter('Mikrofon seviyesi %' + value + ' olarak ayarlandı. Sıfırla ile %100’e dönebilirsin.');
+      } else stopLevelMeter('Test tamamlandı. ' + advice());
+    };
+    function advice() {
+      const { speech, peak } = window.aloAudio.summarize(frames);
+      if (peak >= -1.1) return 'Ses sınıra yaklaşıyor. Mikrofon seviyesini biraz azalt.';
+      if (speech < -48) return 'Ses algılanamadı. Seçili mikrofonu ve konuşma modunu kontrol et.';
+      if (speech < -29) return 'Sesin düşük. Otomatik ayarlamayı deneyebilirsin.';
+      return speech > -12 ? 'Sesin yüksek. Seviyeyi biraz azalt.' : 'Konuşma seviyen uygun görünüyor.';
+    }
+    function sample() {
+      if (epoch !== levelMeterEpoch) return;
+      const elapsed = performance.now() - started;
+      if (elapsed >= (calibrating ? 6000 : 15000)) return finish();
+      if (elapsed - sampled >= 32) {
+        sampled = elapsed;
+        const frame = calibrating ? graph.input() : graph.output();
+        if (elapsed > 400 && (calibrating || graph.track.enabled)) frames.push(frame);
+        const db = graph.track.enabled || calibrating ? frame.rms : -120;
+        micLevelBar.style.width = Math.max(0, 100 + db * 100 / 60) + '%';
+        micDb.textContent = (calibrating ? 'Giriş · ' : '') + (db < -60 ? '—' : Math.round(db)) + ' dBFS';
+        if (elapsed - feedbackAt > 500) {
+          feedbackAt = elapsed;
+          micTestFeedback.textContent = calibrating ? 'Normal sesle konuş · ' + Math.ceil((6000 - elapsed) / 1000) + ' sn'
+            : !graph.track.enabled ? 'Konuşma modu şu anda sesi iletmiyor.'
+            : (monitorAudio ? 'Dinleme açık. ' : '') + (elapsed < 1800 ? 'Normal sesle konuş.' : advice());
+        }
+      }
+      levelMeterRafId = requestAnimationFrame(sample);
+    }
+    clearTimeout(levelMeterTimer);
+    levelMeterTimer = setTimeout(finish, calibrating ? 6100 : 15100);
+    sample();
+  } catch (err) {
+    if (epoch !== levelMeterEpoch) return;
+    micSelect.value = getSettings().micDeviceId;
+    stopLevelMeter(monitorAudio ? 'Dinleme başlatılamadı. Çıkış cihazını kontrol et.' : microphoneErrorMessage(err));
   }
-  if (epoch !== levelMeterEpoch) { if (stream !== localStream) stream.getTracks().forEach(track => track.stop()); return; }
-
-  levelMeterCtx = new AudioContext();
-  const source = levelMeterCtx.createMediaStreamSource(stream);
-  const analyser = levelMeterCtx.createAnalyser();
-  analyser.fftSize = 512;
-  source.connect(analyser);
-  const data = new Uint8Array(analyser.frequencyBinCount);
-  micTestBtn.textContent = '[ TESTİ DURDUR ]';
-  let lastFeedbackAt = 0;
-  const startedAt = performance.now();
-  await levelMeterCtx.resume().catch(() => {});
-  if (epoch !== levelMeterEpoch) return;
-
-  function loop() {
-    analyser.getByteTimeDomainData(data);
-    let sum = 0;
-    for (let i = 0; i < data.length; i++) {
-      const v = (data[i] - 128) / 128;
-      sum += v * v;
-    }
-    const level = Math.sqrt(sum / data.length);
-    micLevelBar.style.width = `${Math.min(100, level * 300)}%`;
-    if (performance.now() - lastFeedbackAt > 800) {
-      lastFeedbackAt = performance.now();
-      const clipped = data.some(value => value < 3 || value > 252);
-      micTestFeedback.textContent = clipped ? 'Ses çok yüksek. Mikrofondan biraz uzaklaş veya giriş seviyesini azalt.' : level > .02 ? 'Sesin algılanıyor. Normal konuşma seviyesi uygun görünüyor.' : 'Ses çok düşük veya sessiz. Konuşmayı ve seçili mikrofonu kontrol et.';
-    }
-    if (performance.now() - startedAt > 15000) { stopLevelMeter(); return; }
-    levelMeterRafId = requestAnimationFrame(loop);
-  }
-  loop();
-  levelMeterTimer = setTimeout(stopLevelMeter, 15000);
-  } catch {
-    stopLevelMeter(); showToast('Mikrofon testi başlatılamadı. Cihaz iznini kontrol et.', 'error');
-  } finally { levelMeterStarting = false; micTestBtn.disabled = false; }
 }
-document.addEventListener('visibilitychange', () => { if (document.hidden && (levelMeterRafId || levelMeterStarting)) stopLevelMeter(); });
+
+function toggleLevelMeter() {
+  if (levelMeterStarting || levelMeterRafId) stopLevelMeter('Test durduruldu.');
+  else void startMicTest('meter');
+}
+micGain.oninput = () => setMicGain(Number(micGain.value));
+document.getElementById('mic-reset').onclick = () => {
+  if (calibrating) stopLevelMeter('Ayarlama iptal edildi.');
+  setMicGain(100);
+};
+calibrateBtn.onclick = () => startMicTest('calibrate');
+listenBtn.onclick = () => monitorAudio ? stopLevelMeter('Dinleme durduruldu.') : startMicTest('listen');
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && (levelMeterRafId || levelMeterStarting)) stopLevelMeter('Test durduruldu.');
+});
 
 // ---- mikrofon modu: her zaman acik / sesle aktif / bas konus ----
 // onemli: analiz akisi (VAD) hicbir zaman kapatilmaz; sadece disariya giden
@@ -862,12 +1001,17 @@ function isEffectivelyMuted() {
 }
 
 function applyTrackEnabledState(autoGateOpen) {
-  if (!localStream) return;
+  if (!localStream || !micGraph) return;
   const enabled = !isEffectivelyMuted() && autoGateOpen;
-  localStream.getAudioTracks().forEach((t) => (t.enabled = enabled));
-  const mode = getSettings().micMode;
+  if (micGraph.track.enabled !== enabled) micGraph.track.enabled = enabled;
+  for (const track of localStream.getAudioTracks()) {
+    if (track.enabled === muted) track.enabled = !muted;
+  }
+  const mode = localStorage.getItem('micMode') || 'always';
   if (mode !== 'always') {
-    micIndicator.textContent = muted ? '[ SUSTURULDU ]' : enabled ? '[ MİK AÇIK ]' : '[ MİK KAPALI ]';
+    const label = muted ? '[ SUSTURULDU ]' : enabled ? '[ MİK AÇIK ]' : '[ MİK KAPALI ]';
+    if (micIndicator.textContent === label) return;
+    micIndicator.textContent = label;
     micIndicator.className = `status-line ${muted ? 'error' : enabled ? 'ok' : ''}`;
   }
 }
@@ -877,37 +1021,20 @@ function stopVoiceActivation() {
     cancelAnimationFrame(vadRafId);
     vadRafId = null;
   }
-  if (audioContext) {
-    audioContext.close();
-    audioContext = null;
-  }
+  vadLastActiveTime = -Infinity;
 }
 
 function startVoiceActivation() {
-  if (!localStream) return;
-  audioContext = new AudioContext();
-  const source = audioContext.createMediaStreamSource(localStream);
-  const analyser = audioContext.createAnalyser();
-  analyser.fftSize = 512;
-  source.connect(analyser);
-  const data = new Uint8Array(analyser.frequencyBinCount);
-
+  if (!micGraph) return;
+  let sampled = -Infinity;
   function loop() {
-    analyser.getByteTimeDomainData(data);
-    let sumSquares = 0;
-    for (let i = 0; i < data.length; i++) {
-      const v = (data[i] - 128) / 128;
-      sumSquares += v * v;
-    }
-    const level = Math.sqrt(sumSquares / data.length);
-    const sensitivity = getSettings().vadSensitivity;
-    const threshold = 0.35 - (sensitivity / 100) * 0.33;
-
+    if (!micGraph) return;
     const now = performance.now();
-    if (level > threshold) vadLastActiveTime = now;
-    const backgroundVoice = !window.api && document.hidden;
-    applyTrackEnabledState(backgroundVoice || now - vadLastActiveTime < 300);
-
+    if (now - sampled < 25) { vadRafId = requestAnimationFrame(loop); return; }
+    sampled = now;
+    const threshold = window.aloAudio.voiceThreshold(Number(localStorage.getItem('vadSensitivity') || '50'));
+    if (!muted && micGraph.output().rms > threshold) vadLastActiveTime = now;
+    applyTrackEnabledState((!window.api && document.hidden) || now - vadLastActiveTime < 380);
     vadRafId = requestAnimationFrame(loop);
   }
   loop();
@@ -944,6 +1071,11 @@ function updatePttRegistration() {
 
 function applyMicMode() {
   stopVoiceActivation();
+  if (localStream && !micGraph) {
+    micGraph = window.aloAudio.create(localStream, savedMicGain());
+    audioContext = micGraph.ctx;
+    watchMicTrack(localStream.getAudioTracks()[0]);
+  }
   setCallAudioSession(Boolean(localStream && currentRoomCode));
   const mode = getSettings().micMode;
   muteBtn.classList.remove('hidden');
@@ -967,6 +1099,7 @@ function applyMicMode() {
 function toggleMute() {
   if (!localStream) return;
   muted = !muted;
+  if (muted) stopLevelMeter();
   muteBtn.textContent = muted ? '[ MİKROFONU AÇ ]' : '[ MİKROFONU KAPAT ]';
   const mode = getSettings().micMode;
   if (mode === 'always') {
@@ -974,8 +1107,10 @@ function toggleMute() {
   } else if (mode === 'ptt') {
     applyTrackEnabledState(pttToggleState);
   }
-  // sesle aktif modda VAD dongusu zaten her karede applyTrackEnabledState cagirir,
-  // muted durumu orada da dikkate alinir.
+  if (mode === 'voice') {
+    vadLastActiveTime = -Infinity;
+    applyTrackEnabledState(!window.api && document.hidden);
+  }
 }
 
 // ---- oda kodu / pano ----
@@ -1435,9 +1570,7 @@ function createPeerConnection(peerId) {
   pc.aloMakingOffer = false;
   pc.aloIgnoreOffer = false;
 
-  if (localStream) {
-    localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
-  }
+  if (micGraph) pc.addTrack(micGraph.track, micGraph.stream);
 
   pc.onicecandidate = (event) => {
     if (event.candidate && peerConnections[peerId] === pc && socket?.connected) {
@@ -1453,7 +1586,9 @@ function createPeerConnection(peerId) {
       document.body.appendChild(audio);
       audioElements[peerId] = audio;
     }
-    audio.srcObject = event.streams[0];
+    const incoming = event.streams[0] || new MediaStream([event.track]);
+    setupSpeakingDetector(peerId, incoming);
+    audio.srcObject = incoming;
     audio.playsInline = true;
     applyParticipantVolume(peerId, participantNames[peerId] || '');
     audio.play().catch(() => document.dispatchEvent(new CustomEvent('alo-playback-blocked')));
@@ -1461,7 +1596,7 @@ function createPeerConnection(peerId) {
     if (speakerId && audio.setSinkId) {
       audio.setSinkId(speakerId).catch(() => {});
     }
-    setupSpeakingDetector(peerId, event.streams[0]);
+
   };
 
   pc.aloRecovery = window.aloCallHealth.createRecovery({
@@ -1473,6 +1608,7 @@ function createPeerConnection(peerId) {
   pc.onconnectionstatechange = () => pc.aloRecovery.changed();
 
   peerConnections[peerId] = pc;
+  pc.aloRecovery.changed();
   return pc;
 }
 
@@ -1482,15 +1618,20 @@ async function callPeer(peerId) {
 }
 
 async function negotiatePeer(peerId, pc, restart = false) {
-  if (!socket?.connected || peerConnections[peerId] !== pc || pc.aloMakingOffer || pc.signalingState !== 'stable') return false;
+  if (!socket?.connected || peerConnections[peerId] !== pc || pc.aloMakingOffer) return false;
+  if (restart && pc.signalingState === 'have-local-offer') {
+    await pc.setLocalDescription({ type: 'rollback' });
+    if (!socket?.connected || peerConnections[peerId] !== pc || pc.aloMakingOffer) return false;
+  }
+  if (pc.signalingState !== 'stable') return false;
   pc.aloMakingOffer = true;
   const epoch = ++pc.aloOfferEpoch;
   const transport = socket.id;
   try {
     const offer = await pc.createOffer(restart ? { iceRestart: true } : undefined);
-    if (epoch !== pc.aloOfferEpoch || pc.signalingState !== 'stable' || peerConnections[peerId] !== pc || socket.id !== transport) return false;
+    if (epoch !== pc.aloOfferEpoch || pc.signalingState !== 'stable' || peerConnections[peerId] !== pc || socket?.id !== transport) return false;
     await pc.setLocalDescription(offer);
-    if (epoch !== pc.aloOfferEpoch || peerConnections[peerId] !== pc || socket.id !== transport) return false;
+    if (epoch !== pc.aloOfferEpoch || peerConnections[peerId] !== pc || socket?.id !== transport) return false;
     socket.emit('signal', { to: peerId, data: { sdp: pc.localDescription } });
     return true;
   } finally { pc.aloMakingOffer = false; }
@@ -1567,7 +1708,7 @@ function setupSpeakingDetector(peerId, stream) {
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 512;
     source.connect(analyser);
-    peerAnalysers[peerId] = { ctx, analyser, data: new Uint8Array(analyser.frequencyBinCount) };
+    peerAnalysers[peerId] = { ctx, stream, analyser, data: new Uint8Array(analyser.frequencyBinCount) };
     ensureSpeakingLoop();
   } catch {
     // ses analiz edilemiyorsa konusma gostergesi olmadan devam et
@@ -1577,6 +1718,11 @@ function setupSpeakingDetector(peerId, stream) {
 function teardownSpeakingDetector(peerId) {
   const entry = peerAnalysers[peerId];
   if (entry) {
+    if (entry.boost) {
+      entry.boost.decoder.pause();
+      entry.boost.decoder.srcObject = null;
+      entry.boost.dest.stream.getTracks().forEach(t => t.stop());
+    }
     entry.ctx.close().catch(() => {});
     delete peerAnalysers[peerId];
   }
@@ -1615,6 +1761,8 @@ function cleanupPeer(peerId) {
     delete peerConnections[peerId];
   }
   if (audioElements[peerId]) {
+    audioElements[peerId].pause();
+    audioElements[peerId].srcObject = null;
     audioElements[peerId].remove();
     delete audioElements[peerId];
   }
@@ -1626,6 +1774,8 @@ function cleanupPeer(peerId) {
 
 function cleanupAllPeers() {
   Object.keys(peerConnections).forEach((id) => cleanupPeer(id));
+  for (const id of Object.keys(participantNames)) delete participantNames[id];
+  for (const id of Object.keys(pendingCandidates)) delete pendingCandidates[id];
   stopSpeakingLoop();
 }
 
@@ -1653,26 +1803,24 @@ function renderParticipants() {
     const vol = document.createElement('input');
     vol.type = 'range';
     vol.min = '0';
-    vol.max = '100';
+    vol.max = '200';
+    vol.dataset.person = name;
     vol.value = String(participantVolumes[name] ?? savedParticipantVolume(name));
     vol.className = 'volume-slider';
     vol.setAttribute('aria-label', `${name} ses seviyesi`);
-    vol.oninput = () => {
-      participantVolumes[name] = Number(vol.value);
-      localStorage.setItem(`alo-volume:${getSession().username}:${name}`, vol.value);
-      applyParticipantVolume(id, name);
-    };
+    vol.title = vol.value + '%';
+    vol.oninput = () => setParticipantVolume(name, vol.value);
     applyParticipantVolume(id, name);
 
     const muteOneBtn = document.createElement('button');
     muteOneBtn.className = 'btn btn-ghost';
-    muteOneBtn.textContent = audioElements[id]?.muted ? '[ SESİ AÇ ]' : '[ SUSTUR ]';
+    muteOneBtn.textContent = participantMuted(name) ? '[ SESİ AÇ ]' : '[ SUSTUR ]';
     muteOneBtn.onclick = () => {
-      const audio = audioElements[id];
-      if (!audio) return;
-      audio.muted = !audio.muted;
-      localStorage.setItem(`alo-muted:${getSession().username}:${name}`, String(audio.muted));
-      muteOneBtn.textContent = audio.muted ? '[ SESİ AÇ ]' : '[ SUSTUR ]';
+      localStorage.setItem(`alo-muted:${getSession().username}:${name}`, String(!participantMuted(name)));
+      for (const [peerId, other] of Object.entries(participantNames)) {
+        if (other === name) applyParticipantVolume(peerId, name);
+      }
+      renderParticipants();
     };
 
     li.append(profileAvatars.image(name), nameSpan, vol, muteOneBtn);
@@ -1703,16 +1851,9 @@ function addParticipant(id, name, avatarId) {
 
 function muteAllIncoming() {
   const shouldMute = muteAllBtn.dataset.state !== 'muted';
-  Object.values(audioElements).forEach((audio) => {
-    audio.muted = shouldMute;
-  });
   muteAllBtn.dataset.state = shouldMute ? 'muted' : '';
   muteAllBtn.textContent = shouldMute ? '[ TÜMÜNÜ AÇ ]' : '[ TÜMÜNÜ SUSTUR ]';
-  participantsList.querySelectorAll('.btn-ghost').forEach((btn) => {
-    if (btn.textContent.includes('SUSTUR') || btn.textContent.includes('SESİ AÇ')) {
-      btn.textContent = shouldMute ? '[ SESİ AÇ ]' : '[ SUSTUR ]';
-    }
-  });
+  for (const id of Object.keys(audioElements)) applyParticipantVolume(id, participantNames[id] || '');
 }
 
 async function kickParticipant(targetSocketId, targetName) {
@@ -2425,6 +2566,7 @@ function enterHomeMode() {
 }
 
 function enterCommunityMode() {
+  stopLevelMeter();
   const entering = communityArea.classList.contains('hidden');
   communityRail.classList.add('collapsed');
   railHomeBtn.classList.remove('active');
@@ -2509,15 +2651,13 @@ function renderVoiceChannelMembers(row, members) {
       const vol = document.createElement('input');
       vol.type = 'range';
       vol.min = '0';
-      vol.max = '100';
+      vol.max = '200';
+      vol.dataset.person = m.username;
       vol.value = String(participantVolumes[m.username] ?? savedParticipantVolume(m.username));
       vol.className = 'volume-slider';
       vol.setAttribute('aria-label', `${m.username} ses seviyesi`);
-      vol.oninput = () => {
-        participantVolumes[m.username] = Number(vol.value);
-        localStorage.setItem(`alo-volume:${getSession().username}:${m.username}`, vol.value);
-        applyParticipantVolume(getPeerIdForUsername(m.username), m.username);
-      };
+      vol.title = vol.value + '%';
+      vol.oninput = () => setParticipantVolume(m.username, vol.value);
       if (peerId) applyParticipantVolume(peerId, m.username);
       item.append(vol);
     }
@@ -3442,31 +3582,11 @@ function joinServerVoiceChannel(serverId, channelId, channelName) {
   performJoinServerVoiceChannel(serverId, channelId, channelName);
 }
 
-async function performJoinServerVoiceChannel(serverId, channelId, channelName) {
-  if (joining) return;
-  joining = true;
-  const stream = await acquireMicStream();
-  if (!stream) {
-    joining = false;
-    return;
-  }
+function performJoinServerVoiceChannel(serverId, channelId, channelName) {
+  return joinVoice({ channel: { serverId, channelId, channelName } });
+}
 
-  teardownCurrentRoomState();
-  resetChat();
-  localStream = stream;
-  muted = false;
-
-  const ack = await emitWithTimeout('join-server-channel', { channelId });
-  if (!ack || ack.error) {
-    showToast(ack?.error || 'kanala katılınamadı', 'error');
-    localStream.getTracks().forEach((t) => t.stop());
-    localStream = null;
-    setCallAudioSession(false);
-    joining = false;
-    return;
-  }
-
-  currentRoomCode = ack.roomCode;
+function showVoiceChannel({ serverId, channelName }) {
   currentChannelServerId = serverId;
   currentChannelDisplayName = channelName;
   const myUsername = getSession().username.toLowerCase();
@@ -3484,16 +3604,6 @@ async function performJoinServerVoiceChannel(serverId, channelId, channelName) {
   updateActiveCallBar();
   if (activeServerDetail && activeServerDetail.id === serverId) renderServerDetail();
   showScreen(roomScreen);
-  renderParticipants();
-  applyChatHistory(ack.chatHistory);
-  applyMicMode();
-
-  for (const peer of ack.existingPeers) {
-    addParticipant(peer.id, peer.displayName, peer.avatarId);
-    await callPeer(peer.id);
-  }
-
-  joining = false;
 }
 
 // ---- topluluk metin kanallari ----
@@ -3878,12 +3988,17 @@ function handleIncomingServerTextMessage(message) {
 
 // ---- oda / gorusme yasam donguesu ----
 
+const fallbackCaptures = new WeakSet();
+function saveMicDevice(id) {
+  saveSetting('micDeviceId', id);
+  micSelect.value = id;
+}
 function callAudioConstraints(deviceId) {
   const settings = getSettings();
   return { ...(deviceId ? { deviceId: { exact: deviceId } } : {}), echoCancellation: settings.echoCancellation, noiseSuppression: settings.noiseSuppression, autoGainControl: settings.autoGainControl };
 }
 
-async function requestMicStream(deviceId) {
+async function requestMicStream(deviceId, rememberFallback = true) {
   try {
     return await navigator.mediaDevices.getUserMedia({ audio: callAudioConstraints(deviceId) });
   } catch (err) {
@@ -3891,8 +4006,8 @@ async function requestMicStream(deviceId) {
     if (!deviceId || !['NotFoundError', 'DevicesNotFoundError', 'OverconstrainedError'].includes(err.name)
       || (err.name === 'OverconstrainedError' && err.constraint && err.constraint !== 'deviceId')) throw err;
     const stream = await navigator.mediaDevices.getUserMedia({ audio: callAudioConstraints('') });
-    saveSetting('micDeviceId', '');
-    micSelect.value = '';
+    if (rememberFallback) saveMicDevice('');
+    fallbackCaptures.add(stream);
     showToast('Kayıtlı mikrofon bulunamadı. Sistem mikrofonuna geçildi; ses ayarlarından değiştirebilirsin.', 'info');
     return stream;
   }
@@ -3946,18 +4061,27 @@ function joinRoomAck(roomCode) {
 // ayrilma bildirir, WebRTC baglantilarini/ses elemanlarini kapatir ve eski
 // mikrofon akisini durdurur. Boylece oda degistirirken hayalet katilimci
 // veya acik kalan mikrofon birakmaz.
-function teardownCurrentRoomState() {
+function teardownCurrentRoomState(keepJoin = false) {
+  joining = keepJoin;
+  clearTimeout(callGraceTimer); callGraceTimer = null;
   roomGeneration++;
+  roomJoinFailed = false;
   clearTimeout(roomRejoinTimer); roomRejoinTimer = null;
   stopLevelMeter();
-  if (socket && currentRoomCode) socket.emit('leave-room');
+  if (socket?.connected && (currentRoomCode || localStream)) socket.emit('leave-room');
   cleanupAllPeers();
   stopVoiceActivation();
+  micSwitchEpoch++;
+  microphoneRecovery = null;
+  micGraph?.close();
+  micGraph = audioContext = null;
   if (localStream) {
     localStream.getTracks().forEach((t) => t.stop());
     localStream = null;
   }
   currentRoomCode = null;
+  muteAllBtn.dataset.state = '';
+  muteAllBtn.textContent = '[ TÜMÜNÜ SUSTUR ]';
   setCallAudioSession(false);
   currentRoomIsOwner = false;
   currentChannelServerId = null;
@@ -3977,51 +4101,81 @@ function updateRoomAccessUI(isOwner, access) {
   }
 }
 
-async function enterRoom(roomCode, stream) {
-  teardownCurrentRoomState();
-  resetChat();
-  localStream = stream;
-  muted = false;
-
-  const result = await joinRoomAck(roomCode);
-  if (!result || result.error) {
-    showToast(result?.error || 'odaya katılınamadı', 'error');
-    setCallAudioSession(false);
-    if (localStream) {
-      localStream.getTracks().forEach((t) => t.stop());
-      localStream = null;
+async function joinVoice({ roomCode, channel, prepare, accept = false }) {
+  if (joining || !socket?.connected) return false;
+  const request = { transport: socket.id, generation: roomGeneration };
+  joining = request;
+  const valid = () => joining === request && roomGeneration === request.generation &&
+    socket?.connected && socket.id === request.transport;
+  let captured, entering = false, committed = false;
+  try {
+    if (prepare) {
+      const result = await prepare();
+      if (!valid()) return false;
+      if (!result?.roomCode) {
+        showToast(result?.error || 'Oda açılamadı.', 'error');
+        return false;
+      }
+      roomCode = result.roomCode;
     }
-    joining = false;
+    captured = await acquireMicStream();
+    if (!valid()) return false;
+    if (!captured) {
+      if (accept) socket.emit('call-response', { roomCode, accepted: false });
+      return false;
+    }
+    if (accept) {
+      const response = await emitWithTimeout('call-response', { roomCode, accepted: true });
+      if (!valid()) return false;
+      if (!response?.ok) {
+        showToast(response?.error || 'Arama artık geçerli değil.', 'error');
+        return false;
+      }
+    }
+    teardownCurrentRoomState(request);
+    request.generation = roomGeneration;
+    entering = true;
+    resetChat();
+    localStream = captured;
+    muted = false;
+    const result = channel
+      ? await emitWithTimeout('join-server-channel', { channelId: channel.channelId })
+      : await joinRoomAck(roomCode);
+    if (!valid()) return false;
+    if (!result || result.error) {
+      showToast(result?.error || 'Görüşmeye katılınamadı.', 'error');
+      return false;
+    }
+    currentRoomCode = result.roomCode || roomCode;
+    applyMicMode();
+    if (channel) showVoiceChannel(channel);
+    else {
+      roomCodeDisplay.textContent = roomCode;
+      updateDirectCallUI(result.roomType);
+      showScreen(roomScreen);
+      updateRoomAccessUI(result.isOwner, result.access);
+    }
+    renderParticipants();
+    applyChatHistory(result.chatHistory);
+    committed = true;
+    // Signalling a slow peer must never hold the room join lock.
+    void connectRoomPeers(result.existingPeers, request.generation, request.transport);
+    return true;
+  } catch {
+    if (valid()) showToast('Ses bağlantısı başlatılamadı. Tekrar katılmayı dene.', 'error');
     return false;
+  } finally {
+    if (joining === request) {
+      joining = false;
+      if (entering && !committed) teardownCurrentRoomState();
+    }
+    if (captured && captured !== localStream) captured.getTracks().forEach(t => t.stop());
+    if (!localStream && !joining) setCallAudioSession(false);
   }
-
-  currentRoomCode = roomCode;
-  roomCodeDisplay.textContent = roomCode;
-  updateDirectCallUI(result.roomType);
-  showScreen(roomScreen);
-  renderParticipants();
-  applyChatHistory(result.chatHistory);
-  updateRoomAccessUI(result.isOwner, result.access);
-  applyMicMode();
-
-  for (const peer of result.existingPeers) {
-    addParticipant(peer.id, peer.displayName, peer.avatarId);
-    await callPeer(peer.id);
-  }
-
-  joining = false;
-  return true;
 }
 
-async function joinRoomWithCode(roomCode) {
-  if (joining) return;
-  joining = true;
-  const stream = await acquireMicStream();
-  if (!stream) {
-    joining = false;
-    return;
-  }
-  await enterRoom(roomCode, stream);
+function joinRoomWithCode(roomCode) {
+  return joinVoice({ roomCode });
 }
 
 function joinRoom() {
@@ -4033,19 +4187,10 @@ function joinRoom() {
   joinRoomWithCode(roomCode);
 }
 
-async function createRoom() {
-  if (joining || !socket) return;
-  joining = true;
+function createRoom() {
   const selected = document.querySelector('input[name="create-room-access"]:checked');
-  const access = selected && selected.value === 'friends' ? 'friends' : 'invite';
-  const ack = await emitWithTimeout('create-room', { access });
-  if (!ack || !ack.roomCode) {
-    showToast(ack?.error || 'oda oluşturulamadı', 'error');
-    joining = false;
-    return;
-  }
-  joining = false;
-  await joinRoomWithCode(ack.roomCode);
+  const access = selected?.value === 'friends' ? 'friends' : 'invite';
+  return joinVoice({ prepare: () => emitWithTimeout('create-room', { access }) });
 }
 
 // ---- arkadas odasina onaysiz katilim ----
@@ -4063,26 +4208,10 @@ function joinFriendRoom(targetUsername) {
 
 async function performJoinFriendRoom(targetUsername) {
   if (joining) return;
-  joining = true;
   setFriendRowsBusy(true);
-
-  const ack = await emitWithTimeout('join-friend-room', { targetUsername });
-  if (!ack || ack.error) {
-    showToast(ack?.error || 'odaya katılınamadı', 'error');
-    joining = false;
-    setFriendRowsBusy(false);
-    return;
-  }
-
-  joining = false;
-  const roomCode = ack.roomCode;
-  const stream = await acquireMicStream();
-  if (!stream) {
-    setFriendRowsBusy(false);
-    return;
-  }
-  await enterRoom(roomCode, stream);
-  setFriendRowsBusy(false);
+  try {
+    await joinVoice({ prepare: () => emitWithTimeout('join-friend-room', { targetUsername }) });
+  } finally { setFriendRowsBusy(false); }
 }
 
 function setFriendRowsBusy(busy) {
@@ -4144,6 +4273,7 @@ function connectSocket() {
   });
 
   socket.on('disconnect', () => {
+    if (joining && !currentRoomCode) teardownCurrentRoomState();
     if (currentRoomCode) {
       showToast('sunucu bağlantısı koptu, yeniden bağlanılıyor...', 'error', 0);
     }
@@ -4214,16 +4344,28 @@ function connectSocket() {
   });
 
   socket.on('peer-joined', ({ id, displayName, avatarId }) => {
+    clearTimeout(callGraceTimer); callGraceTimer = null;
     addParticipant(id, displayName, avatarId);
   });
 
   socket.on('signal', handleSignal);
 
-  socket.on('peer-left', ({ id }) => {
+  socket.on('peer-left', ({ id, reconnecting }) => {
     cleanupPeer(id);
     if (currentRoomType === 'call' && currentRoomCode) {
-      leaveRoom();
-      showToast('Karşı taraf görüşmeden ayrıldı.', 'info');
+      if (reconnecting) {
+        const generation = roomGeneration;
+        showToast('Karşı tarafın bağlantısı kesildi. 30 saniye bekleniyor.', 'info');
+        clearTimeout(callGraceTimer);
+        callGraceTimer = setTimeout(() => {
+          if (generation !== roomGeneration || Object.keys(participantNames).length) return;
+          leaveRoom();
+          showToast('Karşı taraf yeniden bağlanamadı.', 'info');
+        }, 30000);
+      } else {
+        leaveRoom();
+        showToast('Karşı taraf görüşmeden ayrıldı.', 'info');
+      }
     }
   });
 
@@ -4394,6 +4536,7 @@ async function performRoomRejoin(attempt = 0) {
   const transport = socket?.id;
   await fetchIceServers();
   if (currentRoomCode !== roomCode || roomGeneration !== generation || socket?.id !== transport || !socket?.connected) return;
+  roomJoinFailed = true;
   cleanupAllPeers();
   const channelMatch = currentRoomType === 'server-channel' && /^CH(\d+)$/.exec(roomCode);
   const result = channelMatch
@@ -4415,60 +4558,70 @@ async function performRoomRejoin(attempt = 0) {
     showScreen(joinScreen);
     return;
   }
+  roomJoinFailed = false;
+  if (result.existingPeers?.length) { clearTimeout(callGraceTimer); callGraceTimer = null; }
   await restoreCallMicrophone(false);
   if (currentRoomCode !== roomCode || roomGeneration !== generation || socket?.id !== transport) return;
   renderParticipants();
   applyChatHistory(result.chatHistory);
   document.dispatchEvent(new CustomEvent('alo-room-rejoined'));
-  for (const peer of result.existingPeers) {
-    if (currentRoomCode !== roomCode || roomGeneration !== generation || socket?.id !== transport) return;
+  await connectRoomPeers(result.existingPeers, generation, transport);
+}
+
+async function connectRoomPeers(peers, generation, transport) {
+  const tasks = [];
+  for (const peer of peers || []) {
+    if (generation !== roomGeneration || !currentRoomCode || socket?.id !== transport || !socket.connected) break;
     addParticipant(peer.id, peer.displayName, peer.avatarId);
-    await callPeer(peer.id);
+    tasks.push(callPeer(peer.id).catch(() => {
+      if (generation !== roomGeneration || socket?.id !== transport) return;
+      const pc = peerConnections[peer.id];
+      if (pc) void pc.aloRecovery?.recover(false);
+      else document.dispatchEvent(new CustomEvent('alo-recovery-needed'));
+    }));
   }
+  await Promise.allSettled(tasks);
 }
 
 async function restoreCallMicrophone(manual = false) {
-  if (!currentRoomCode) return false;
-  const tracks = localStream?.getAudioTracks() || [];
-  if (tracks.some(track => track.readyState === 'live') && (!manual || !tracks.every(track => track.muted))) {
-    setCallAudioSession(true);
-    if (audioContext && audioContext.state !== 'running') void audioContext.resume().catch(() => {});
-    return !tracks.every(track => track.muted);
-  }
+  if (!currentRoomCode || !micGraph) return false;
+  setCallAudioSession(true);
+  void micGraph.resume().catch(() => {});
+  const track = localStream?.getAudioTracks()[0];
+  if (track?.readyState === 'live' && (!manual || !track.muted)) return !track.muted;
   if (microphoneRecovery) return microphoneRecovery;
+  const generation = roomGeneration, epoch = micSwitchEpoch;
   if (!manual) {
     try { if ((await navigator.permissions.query({ name: 'microphone' })).state !== 'granted') return false; }
     catch { return false; }
   }
   if (microphoneRecovery) return microphoneRecovery;
-  const generation = roomGeneration;
-  microphoneRecovery = (async () => {
-    const captured = await acquireMicStream();
-    if (!captured) return false;
-    if (generation !== roomGeneration || !currentRoomCode) { captured.getTracks().forEach(track => track.stop()); return false; }
-    const track = captured.getAudioTracks()[0];
-    try {
-      for (const pc of Object.values(peerConnections)) {
-        const sender = pc.getSenders().find(sender => sender.track?.kind === 'audio');
-        if (sender) await sender.replaceTrack(track);
-      }
-      if (generation !== roomGeneration || !currentRoomCode) { captured.getTracks().forEach(track => track.stop()); return false; }
-      const old = localStream; localStream = captured;
-      old?.getTracks().forEach(track => track.stop());
-      applyMicMode(); return true;
-    } catch { captured.getTracks().forEach(track => track.stop()); return false; }
-  })().finally(() => { microphoneRecovery = null; });
-  return microphoneRecovery;
+  if (generation !== roomGeneration || epoch !== micSwitchEpoch || !currentRoomCode) return false;
+  const task = switchMicDevice(getSettings().micDeviceId, true);
+  microphoneRecovery = task;
+  try { return await task; }
+  finally { if (microphoneRecovery === task) microphoneRecovery = null; }
 }
 
 async function recoverActiveCall(manual = false) {
   if (!currentRoomCode || document.hidden) return;
   if (!socket?.connected) { socket?.connect(); return; }
+  const generation = roomGeneration;
   await restoreCallMicrophone(manual);
-  if (!Object.keys(peerConnections).length || manual) await rejoinAfterReconnect();
-  else await Promise.all(Object.values(peerConnections).map(pc => pc.aloRecovery?.recover()));
+  if (generation !== roomGeneration || !currentRoomCode || !socket?.connected) return;
+  if (roomRecovery) return roomRecovery.promise;
+  if (manual && (!Object.keys(peerConnections).length || roomRejoinTimer || roomJoinFailed)) {
+    await rejoinAfterReconnect();
+    return;
+  }
+  for (const pc of Object.values(peerConnections)) {
+    if (manual || ['disconnected', 'failed'].includes(pc.connectionState)) void pc.aloRecovery?.recover(manual);
+  }
+  for (const entry of Object.values(peerAnalysers)) {
+    if (entry.ctx.state !== 'running') void entry.ctx.resume().catch(() => {});
+  }
   for (const audio of Object.values(audioElements)) await audio.play().catch(() => document.dispatchEvent(new CustomEvent('alo-playback-blocked')));
-  document.dispatchEvent(new CustomEvent('alo-network-restored'));
+  if (generation === roomGeneration) document.dispatchEvent(new CustomEvent('alo-network-restored', { detail: { manual } }));
 }
 window.addEventListener('online', () => { void recoverActiveCall().catch(() => {}); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) void recoverActiveCall().catch(() => {}); });
@@ -5110,8 +5263,18 @@ textChannelScrollBtn.addEventListener('click', () => {
 tabBtns.forEach((btn) => btn.addEventListener('click', () => showTab(btn.dataset.tab)));
 
 micSelect.addEventListener('change', async () => {
-  saveSetting('micDeviceId', micSelect.value);
-  if (localStream) await switchMicDevice(micSelect.value);
+  const id = micSelect.value;
+  const testing = levelMeterStarting || levelMeterRafId;
+  if (testing) stopLevelMeter('Mikrofon değiştiriliyor…');
+  if (localStream) {
+    const ok = await switchMicDevice(id);
+    if (ok && testing && !document.hidden && !document.getElementById('tab-settings').classList.contains('hidden')) void startMicTest('meter');
+  } else if (testing) {
+    await startMicTest('meter', id, true);
+  } else {
+    // Selecting a device outside a test or a call must not open the mic.
+    saveMicDevice(id);
+  }
 });
 
 speakerSelect.addEventListener('change', () => {
@@ -5261,21 +5424,7 @@ acceptCallBtn.addEventListener('click', async () => {
   if (!pendingIncomingCall || joining) return;
   const { roomCode } = pendingIncomingCall;
   hideIncomingCall();
-  joining = true;
-  const stream = await acquireMicStream();
-  if (!stream) {
-    joining = false;
-    socket.emit('call-response', { roomCode, accepted: false });
-    return;
-  }
-  const response = await emitWithTimeout('call-response', { roomCode, accepted: true });
-  if (!response?.ok) {
-    stream.getTracks().forEach((track) => track.stop());
-    joining = false;
-    showToast(response?.error || 'Arama artık geçerli değil.', 'error');
-    return;
-  }
-  await enterRoom(roomCode, stream);
+  await joinVoice({ roomCode, accept: true });
 });
 
 declineCallBtn.addEventListener('click', () => {

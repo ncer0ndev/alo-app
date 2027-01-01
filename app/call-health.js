@@ -10,10 +10,11 @@
       if (attempts >= 3) { onExhausted(); return; }
       const epoch = generation;
       busy = true;
-      try { await negotiate(); attempts++; }
-      catch { attempts++; }
+      try { await negotiate(); }
+      catch { /* A failed offer is retried independently for this peer. */ }
       finally {
         busy = false;
+        if (epoch === generation) attempts++;
         if (!disposed && epoch === generation && getState() !== 'connected' && getState() !== 'closed') schedule(4000 * Math.max(1, attempts));
       }
     }
@@ -21,11 +22,17 @@
       changed() {
         const state = getState();
         if (state === 'connected') { generation++; attempts = 0; clear(); }
+        else if ((state === 'new' || state === 'connecting') && !timer && !busy) schedule(12000);
         else if (state === 'failed') schedule(0);
         else if (state === 'disconnected') schedule(4000);
         else if (state === 'closed') { disposed = true; clear(); }
       },
-      recover() { attempts = 0; clear(); return retry(true); },
+      recover(manual = true) {
+        if (!manual && (getState() === 'connected' || timer !== null || attempts >= 3)) return;
+        if (manual) attempts = 0;
+        clear();
+        return retry(manual);
+      },
       dispose() { disposed = true; generation++; clear(); },
     };
   }
@@ -36,7 +43,14 @@
     const next = new Map();
     const entries = [...report.values()];
     const selected = entries.find(row => row.type === 'transport' && row.selectedCandidatePairId)?.selectedCandidatePairId;
+    let route = null;
     for (const row of entries) {
+      if (row.type === 'candidate-pair' && row.state === 'succeeded' &&
+          (selected ? row.id === selected : row.nominated)) {
+        const local = report.get(row.localCandidateId), remote = report.get(row.remoteCandidateId);
+        if (local?.candidateType === 'relay' || remote?.candidateType === 'relay') route = 'relay';
+        else if (local?.candidateType && remote?.candidateType) route = 'direct';
+      }
       if (row.type === 'candidate-pair' && row.state === 'succeeded' && (row.id === selected || (!selected && row.nominated)) && Number.isFinite(row.currentRoundTripTime)) rtt = row.currentRoundTripTime * 1000;
       if (row.type !== 'inbound-rtp' || (row.kind || row.mediaType) !== 'audio' || row.isRemote) continue;
       if (Number.isFinite(row.jitter)) jitter = Math.max(jitter || 0, row.jitter * 1000);
@@ -50,9 +64,38 @@
     const loss = sampled && lost + received > 0 ? lost * 100 / (lost + received) : null;
     const known = rtt !== null || jitter !== null || loss !== null;
     const grade = !known ? 'unknown' : rtt > 400 || jitter > 80 || loss > 5 ? 'poor' : rtt > 200 || jitter > 35 || loss > 2 ? 'fair' : 'good';
-    return { rtt, jitter, loss, grade, next };
+    return { rtt, jitter, loss, grade, next, route };
   }
-  const api = { createRecovery, summarizeStats };
+  // Allocation only: no media tracks, remote peer, or SDP leaves the client.
+  function probeTurn(servers, signal, Peer = RTCPeerConnection) {
+    const relays = servers.filter(server => [server.urls].flat().some(url => /^turns?:/i.test(url)));
+    if (!relays.length) return Promise.resolve('missing');
+    if (signal.aborted) return Promise.resolve('cancelled');
+    return new Promise(resolve => {
+      let pc, done = false;
+      const cancel = () => finish('cancelled');
+      function finish(result) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', cancel);
+        pc?.close();
+        resolve(result);
+      }
+      const timer = setTimeout(() => finish('timeout'), 10000);
+      signal.addEventListener('abort', cancel, { once: true });
+      try {
+        pc = new Peer({ iceServers: relays, iceTransportPolicy: 'relay' });
+        pc.onicecandidate = ({ candidate }) => {
+          if (!candidate) finish('failed');
+          else if (candidate.type === 'relay' || / typ relay\b/.test(candidate.candidate)) finish('allocated');
+        };
+        pc.createDataChannel('check');
+        pc.createOffer().then(offer => !done && pc.setLocalDescription(offer)).catch(() => finish('failed'));
+      } catch { finish('failed'); }
+    });
+  }
+  const api = { createRecovery, summarizeStats, probeTurn };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.aloCallHealth = api;
 })(typeof window === 'undefined' ? globalThis : window);

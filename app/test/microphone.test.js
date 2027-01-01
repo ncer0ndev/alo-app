@@ -13,7 +13,7 @@ function fixture(errors = []) {
     saveSetting: (...args) => saved.push(args), micSelect: { value: 'old' }, showToast() {},
   };
   vm.createContext(context);
-  vm.runInContext(source.slice(source.indexOf('function callAudioConstraints('), source.indexOf('async function acquireMicStream(')), context);
+  vm.runInContext(source.slice(source.indexOf('const fallbackCaptures ='), source.indexOf('async function acquireMicStream(')), context);
   return { context, calls, saved, stream };
 }
 test('missing saved microphone falls back and saves default only after successful capture', async () => {

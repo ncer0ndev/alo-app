@@ -9,7 +9,7 @@ function fixture(room, type) {
   const calls = [], events = [];
   const context = {
     currentRoomCode: room, currentRoomType: type,
-    roomGeneration: 0, roomRecovery: null, roomRejoinTimer: null, socket: { id: 'local-socket', connected: true },
+    roomGeneration: 0, callGraceTimer: null, roomRecovery: null, roomRejoinTimer: null, socket: { id: 'local-socket', connected: true },
     clearTimeout() {}, setTimeout() { return 1; },
     restoreCallMicrophone: async () => true, fetchIceServers: async () => {},
     teardownCurrentRoomState() { context.currentRoomCode = null; },

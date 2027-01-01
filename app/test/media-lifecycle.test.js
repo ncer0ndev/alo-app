@@ -11,6 +11,11 @@ function media() {
 function microphone() {
   const old = media(), captured = media();
   const context = { localStream: old, roomGeneration: 1, currentRoomCode: 'ABC123', micSwitchEpoch: 0, muted: true,
+    micSelect: { value: 'old' }, saved: 'old', fallbackCaptures: new WeakSet(),
+    getSettings: () => ({ micDeviceId: context.saved, micMode: 'always' }),
+    saveMicDevice: id => { context.saved = id; }, vadLastActiveTime: 0,
+    micGraph: { track: { enabled: false }, replace(next) { this.input = next; } },
+    applyTrackEnabledState: open => { context.micGraph.track.enabled = !context.muted && open; },
     requestMicStream: async () => captured, peerConnections: {}, applyMicMode() {}, showToast() {}, microphoneErrorMessage: () => 'failed',
   };
   vm.createContext(context);
@@ -34,16 +39,30 @@ test('latest microphone selection wins even when older capture completes later',
   assert.equal(f.context.localStream, latest); assert.equal(f.captured.track.readyState, 'ended');
   assert.equal(latest.track.enabled, false);
 });
-test('failed microphone replacement rolls back peers and releases the new device', async () => {
+test('a failed device switch keeps the old graph, selected device and preference', async () => {
   const f = microphone();
-  const sender = { track: f.old.track, async replaceTrack(track) { this.track = track; } };
-  f.context.peerConnections = {
-    a: { getSenders: () => [sender] },
-    b: { getSenders: () => [{ track: f.old.track, replaceTrack: async () => { throw Error('closed'); } }] },
-  };
-  await f.context.switchMicDevice('new');
-  assert.equal(sender.track, f.old.track); assert.equal(f.context.localStream, f.old);
+  f.context.micSelect.value = 'new';
+  f.context.micGraph.replace = () => { throw Error('device failed'); };
+  assert.equal(await f.context.switchMicDevice('new'), false);
+  assert.equal(f.context.micSelect.value, 'old');
+  assert.equal(f.context.saved, 'old');
+  assert.equal(f.context.localStream, f.old);
   assert.equal(f.old.track.readyState, 'live'); assert.equal(f.captured.track.readyState, 'ended');
+});
+test('recovery keeps the outgoing track gated throughout replacement while muted', async () => {
+  const f = microphone(), output = f.context.micGraph.track;
+  let checked = false;
+  f.captured.track.enabled = true;
+  f.context.micGraph.replace = next => {
+    checked = true;
+    assert.equal(next.track.enabled, false);
+    assert.equal(output.enabled, false);
+  };
+  assert.equal(await f.context.switchMicDevice('new', true), true);
+  assert.ok(checked);
+  assert.equal(f.context.micGraph.track, output);
+  assert.equal(output.enabled, false);
+  assert.equal(f.context.saved, 'new');
 });
 function screen() {
   const captured = media(), emitted = [];
